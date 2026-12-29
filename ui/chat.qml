@@ -508,6 +508,21 @@ Item {
         }
 
         property bool stickToBottom: true
+        property int editingMessageId: -1
+
+        function hasLaterUserMessage(fromIndex) {
+            for (let i = fromIndex + 1; i < count; i++) {
+                const item = model.get(i)
+                if (item && item.role === "user") return true
+            }
+            return false
+        }
+
+        function cancelEdit() {
+            editingMessageId = -1
+            editConfirmDialog.close()
+        }
+
         onMovementStarted: stickToBottom = false
         onMovementEnded: stickToBottom = atYEnd
         onContentHeightChanged: if (stickToBottom) Qt.callLater(positionViewAtEnd)
@@ -518,9 +533,13 @@ Item {
                 if (messages.stickToBottom) Qt.callLater(messages.positionViewAtEnd)
             }
             function onConversationChanged() {
+                messages.cancelEdit()
                 messages.stickToBottom = true
                 switchFade.restart()
                 Qt.callLater(messages.positionViewAtEnd)
+            }
+            function onGenerationChanged() {
+                if (backend.isGenerating) messages.cancelEdit()
             }
         }
 
@@ -539,8 +558,25 @@ Item {
 
             readonly property bool isUser: role === "user"
             readonly property bool isLast: index === messages.count - 1
+            readonly property bool isEditing: isUser && messages.editingMessageId === id
             width: messages.width
             height: column.implicitHeight
+
+            function requestSave(newText) {
+                if (backend.isGenerating) return
+                if (newText.trim().length === 0 && msg.images.length === 0) return
+                if (messages.hasLaterUserMessage(msg.index)) {
+                    editConfirmDialog.messageId = msg.id
+                    editConfirmDialog.editedText = newText
+                    editConfirmDialog.removedCount = Math.max(0, messages.count - 1 - msg.index)
+                    editConfirmDialog.open()
+                    return
+                }
+                if (backend.editAndRegenerate(msg.id, newText)) {
+                    messages.stickToBottom = true
+                    messages.editingMessageId = -1
+                }
+            }
 
             HoverHandler { id: hover }
 
@@ -580,7 +616,7 @@ Item {
                         }
                     }
                     Item {
-                        visible: msg.content !== ""
+                        visible: !msg.isEditing && msg.content !== ""
                         anchors.right: parent.right
                         width: Math.min(userText.implicitWidth + 38, parent.width * 0.78)
                         height: userText.implicitHeight + 24
@@ -600,11 +636,152 @@ Item {
                             textFormat: TextEdit.PlainText
                         }
                     }
+                    Loader {
+                        id: editLoader
+                        active: msg.isEditing
+                        visible: active
+                        anchors.right: parent.right
+                        width: Math.min(parent.width, Math.max(360, parent.width * 0.88))
+                        height: active && item ? item.implicitHeight : 0
+                        sourceComponent: Component {
+                            Item {
+                                implicitHeight: editCol.implicitHeight + 24
+
+                                C.Glass {
+                                    anchors.fill: parent
+                                    radius: 18
+                                    fill: Theme.userBubble
+                                    active: editArea.activeFocus
+                                }
+
+                                ColumnLayout {
+                                    id: editCol
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.margins: 12
+                                    anchors.leftMargin: 14
+                                    anchors.rightMargin: 14
+                                    spacing: 10
+
+                                    ScrollView {
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: Math.min(Math.max(editArea.implicitHeight, 44), 260)
+                                        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                                        TextArea {
+                                            id: editArea
+                                            enabled: !backend.isGenerating
+                                            text: msg.content
+                                            placeholderText: "Edit message…"
+                                            placeholderTextColor: Theme.textTertiary
+                                            color: Theme.text
+                                            selectionColor: Theme.brand
+                                            selectedTextColor: "#ffffff"
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontMd + 1
+                                            wrapMode: TextArea.Wrap
+                                            leftPadding: 4
+                                            rightPadding: 6
+                                            topPadding: 4
+                                            bottomPadding: 4
+                                            background: null
+                                            focusPolicy: Qt.StrongFocus
+
+                                            Accessible.role: Accessible.EditableText
+                                            Accessible.name: "Edit message"
+                                            Accessible.description: "Edit your message. Press Return to save and regenerate, Shift+Return for a new line, or Escape to cancel."
+                                            Accessible.focusable: true
+                                            Accessible.focused: activeFocus
+
+                                            Component.onCompleted: {
+                                                forceActiveFocus()
+                                                cursorPosition = length
+                                            }
+                                            Keys.onReturnPressed: (event) => {
+                                                if (event.modifiers & Qt.ShiftModifier) {
+                                                    event.accepted = false
+                                                    return
+                                                }
+                                                event.accepted = true
+                                                msg.requestSave(editArea.text)
+                                            }
+                                            Keys.onEnterPressed: (event) => Keys.returnPressed(event)
+                                            Keys.onEscapePressed: (event) => {
+                                                event.accepted = true
+                                                messages.editingMessageId = -1
+                                            }
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+
+                                        Text {
+                                            readonly property bool willDiscardLater:
+                                                messages.count > msg.index + 1
+                                                && messages.hasLaterUserMessage(msg.index)
+                                            visible: willDiscardLater
+                                            text: "Removes later turns"
+                                            color: Theme.textTertiary
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontXs
+                                            elide: Text.ElideRight
+                                            Layout.fillWidth: true
+                                        }
+                                        Item {
+                                            visible: !(messages.count > msg.index + 1
+                                                       && messages.hasLaterUserMessage(msg.index))
+                                            Layout.fillWidth: true
+                                        }
+
+                                        C.ActionButton {
+                                            text: "Cancel"
+                                            kind: "secondary"
+                                            compact: true
+                                            accessibleName: "Cancel editing"
+                                            accessibleDescription: "Discard changes and exit edit mode"
+                                            onClicked: messages.editingMessageId = -1
+                                        }
+                                        C.ActionButton {
+                                            text: "Save & regenerate"
+                                            kind: "primary"
+                                            compact: true
+                                            enabled: !backend.isGenerating
+                                                && (editArea.text.trim().length > 0 || msg.images.length > 0)
+                                            accessibleName: "Save and regenerate"
+                                            accessibleDescription: "Save the edited message, remove later messages, and generate a new reply"
+                                            onClicked: msg.requestSave(editArea.text)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Row {
                         anchors.right: parent.right
-                        opacity: hover.hovered ? 1 : 0
+                        visible: !msg.isEditing
+                        spacing: 2
+                        opacity: hover.hovered || editBtn.visualFocus || copyBtn.visualFocus ? 1 : 0
                         Behavior on opacity { NumberAnimation { duration: Theme.fast } }
-                        CopyButton { textToCopy: msg.content }
+                        C.IconButton {
+                            id: editBtn
+                            iconName: "edit"
+                            iconSize: 15
+                            implicitWidth: 28
+                            implicitHeight: 28
+                            enabled: !backend.isGenerating
+                            tip: backend.isGenerating ? "Wait for the current response to finish" : "Edit message"
+                            accessibleName: "Edit message"
+                            accessibleDescription: "Edit this message and regenerate the reply"
+                            onClicked: {
+                                messages.editingMessageId = msg.id
+                                Qt.callLater(function() {
+                                    messages.positionViewAtIndex(msg.index, ListView.Contain)
+                                })
+                            }
+                        }
+                        CopyButton { id: copyBtn; textToCopy: msg.content }
                     }
                 }
 
@@ -729,6 +906,29 @@ Item {
                     }
                 }
             }
+        }
+    }
+
+    C.ConfirmDialog {
+        id: editConfirmDialog
+        property int messageId: -1
+        property string editedText: ""
+        property int removedCount: 0
+        title: "Edit earlier message?"
+        message: removedCount === 1
+            ? "Saving this edit will permanently remove 1 later message and regenerate the reply from here."
+            : "Saving this edit will permanently remove " + removedCount + " later messages and regenerate the reply from here."
+        confirmText: "Save & regenerate"
+        cancelText: "Cancel"
+        destructive: true
+        onConfirmed: {
+            if (messageId < 0) return
+            if (backend.editAndRegenerate(messageId, editedText)) {
+                messages.stickToBottom = true
+                messages.editingMessageId = -1
+            }
+            messageId = -1
+            editedText = ""
         }
     }
 

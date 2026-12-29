@@ -1065,6 +1065,63 @@ class Backend(QObject):
             return
         self._start_generation(self._conversation.id)
 
+    @Slot(int, str, result=bool)
+    def editAndRegenerate(self, message_id: int, text: str) -> bool:  # noqa: N802
+        if not self._ready or self._conversation is None:
+            return False
+        if self.is_generating:
+            self.toast.emit("Please wait for the current response to finish.", "info")
+            return False
+        if not self._runtime_ok:
+            self.toast.emit(
+                "The local llama.cpp runtime failed to load. See the log for details.", "error"
+            )
+            return False
+
+        conv = self._conversation
+        msgs = self.db.messages(conv.id)
+        target = next((m for m in msgs if m.id == message_id), None)
+        if target is None or target.role != "user":
+            return False
+
+        new_text = text.strip()
+        images = list(target.metadata.get("images", []))
+        if not new_text and not images:
+            return False
+
+        self.db.update_message(target.id, new_text)
+        self.db.touch(conv.id)
+        removed = self.db.delete_messages_after(conv.id, target.id)
+        self._cleanup_removed_attachments(conv.id, removed)
+
+        row = self.messages.find("id", target.id)
+        if row >= 0:
+            while self.messages.count > row + 1:
+                self.messages.remove(self.messages.count - 1)
+            self.messages.update(
+                row, self._message_item(target.id, "user", new_text, "", target.metadata)
+            )
+        else:
+            self._load_messages()
+
+        self.reload_conversations()
+        self._start_generation(conv.id)
+        return True
+
+    def _cleanup_removed_attachments(self, conversation_id: str, removed: list[Any]) -> None:
+        if not removed:
+            return
+        remaining_images = {
+            p for m in self.db.messages(conversation_id) for p in m.metadata.get("images", [])
+        }
+        for m in removed:
+            for p in m.metadata.get("images", []):
+                if p in remaining_images:
+                    continue
+                path = Path(p)
+                if path.is_relative_to(self.paths.attachments):
+                    path.unlink(missing_ok=True)
+
     @Slot()
     def stopGeneration(self) -> None:  # noqa: N802
         self._gen_stop.set()

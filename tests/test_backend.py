@@ -524,6 +524,173 @@ class TestRegenerate:
         assert backend.messages.count == 0
 
 
+class TestEditAndRegenerate:
+    """Test editing sent user messages, truncating later turns, and regenerating."""
+
+    @staticmethod
+    def _wait_done(backend: Backend) -> None:
+        if backend._gen_thread:
+            backend._gen_thread.join(timeout=3.0)
+        QGuiApplication.processEvents()
+
+    def test_edit_last_user_message_updates_and_regenerates(self, initialized_backend):
+        backend, fake_engine = initialized_backend
+        seen_prompts = []
+        orig_generate = fake_engine.generate
+
+        def recording_generate(messages, params, on_token, should_stop):
+            seen_prompts.append(list(messages))
+            return orig_generate(messages, params, on_token, should_stop)
+
+        fake_engine.generate = recording_generate
+        assert backend.sendMessage("Tell me a fcat", []) is True
+        self._wait_done(backend)
+
+        user_msg_id = backend.db.messages(backend.currentConversationId)[0].id
+        fake_engine.chunks = ["Fixed", " reply!"]
+
+        assert backend.editAndRegenerate(user_msg_id, "  Tell me a fact  ") is True
+        self._wait_done(backend)
+
+        msgs = backend.db.messages(backend.currentConversationId)
+        assert [(m.role, m.content) for m in msgs] == [
+            ("user", "Tell me a fact"),
+            ("assistant", "Fixed reply!"),
+        ]
+        assert backend.messages.count == 2
+        assert backend.messages.items()[0]["content"] == "Tell me a fact"
+        assert backend.messages.items()[1]["content"] == "Fixed reply!"
+        assert seen_prompts[-1][-1].content == "Tell me a fact"
+
+    def test_edit_earlier_user_message_truncates_later_turns(self, initialized_backend):
+        backend, fake_engine = initialized_backend
+        seen_prompts = []
+        orig_generate = fake_engine.generate
+
+        def recording_generate(messages, params, on_token, should_stop):
+            seen_prompts.append(list(messages))
+            return orig_generate(messages, params, on_token, should_stop)
+
+        fake_engine.generate = recording_generate
+        assert backend.sendMessage("First question", []) is True
+        self._wait_done(backend)
+        assert backend.sendMessage("Second question", []) is True
+        self._wait_done(backend)
+        assert backend.messages.count == 4
+
+        first_id = backend.db.messages(backend.currentConversationId)[0].id
+        fake_engine.chunks = ["Fresh", " answer"]
+
+        assert backend.editAndRegenerate(first_id, "Revised first question") is True
+        self._wait_done(backend)
+
+        msgs = backend.db.messages(backend.currentConversationId)
+        assert [(m.role, m.content) for m in msgs] == [
+            ("user", "Revised first question"),
+            ("assistant", "Fresh answer"),
+        ]
+        assert backend.messages.count == 2
+        assert [m.content for m in seen_prompts[-1] if m.role != "system"] == [
+            "Revised first question"
+        ]
+
+    def test_edit_preserves_images_and_cleans_removed_attachments(
+        self, initialized_backend, tmp_path
+    ):
+        backend, _ = initialized_backend
+        img1 = backend.paths.attachments / "keep.png"
+        img1.write_bytes(b"img1")
+        img2 = backend.paths.attachments / "drop.png"
+        img2.write_bytes(b"img2")
+        outside = tmp_path / "external.png"
+        outside.write_bytes(b"ext")
+
+        conv = backend.db.create_conversation("Vision chat")
+        u1 = backend.db.add_message(conv.id, "user", "First", metadata={"images": [str(img1)]})
+        backend.db.add_message(conv.id, "assistant", "Reply 1")
+        backend.db.add_message(
+            conv.id, "user", "Second", metadata={"images": [str(img2), str(outside)]}
+        )
+        backend.db.add_message(conv.id, "assistant", "Reply 2")
+        backend.openConversation(conv.id)
+
+        # Even clearing text must succeed when the edited message has images attached
+        assert backend.editAndRegenerate(u1.id, "   ") is True
+        self._wait_done(backend)
+
+        msgs = backend.db.messages(conv.id)
+        assert len(msgs) == 2
+        assert msgs[0].content == ""
+        assert msgs[0].metadata["images"] == [str(img1)]
+        assert len(backend.messages.items()[0]["images"]) == 1
+        assert img1.exists()
+        assert not img2.exists()
+        assert outside.exists()
+
+    def test_edit_keeps_attachment_still_referenced_by_kept_message(self, initialized_backend):
+        backend, _ = initialized_backend
+        shared = backend.paths.attachments / "shared.png"
+        shared.write_bytes(b"shared")
+
+        conv = backend.db.create_conversation("Shared image")
+        u1 = backend.db.add_message(conv.id, "user", "First", metadata={"images": [str(shared)]})
+        backend.db.add_message(conv.id, "assistant", "Reply 1")
+        backend.db.add_message(conv.id, "user", "Second", metadata={"images": [str(shared)]})
+        backend.openConversation(conv.id)
+
+        assert backend.editAndRegenerate(u1.id, "Updated first") is True
+        self._wait_done(backend)
+        assert shared.exists()
+
+    def test_edit_blocked_while_generating(self, initialized_backend):
+        backend, _ = initialized_backend
+        slow_engine = FakeTestEngine(response_chunks=["chunk"] * 100, initial_id="test-model")
+        backend.runtime._engine = slow_engine
+        backend.sendMessage("Original", [])
+        msg_id = backend.db.messages(backend.currentConversationId)[0].id
+
+        toast_mock = MagicMock()
+        backend.toast.connect(toast_mock)
+        try:
+            assert backend.is_generating
+            assert backend.editAndRegenerate(msg_id, "Should not apply") is False
+            toast_mock.assert_called_once()
+            assert backend.db.messages(backend.currentConversationId)[0].content == "Original"
+        finally:
+            backend.stopGeneration()
+            self._wait_done(backend)
+
+    def test_edit_rejects_invalid_inputs_without_mutating_db(self, initialized_backend):
+        backend, _ = initialized_backend
+        backend.sendMessage("Hello", [])
+        self._wait_done(backend)
+        conv_id = backend.currentConversationId
+        user_id, assistant_id = [m.id for m in backend.db.messages(conv_id)]
+
+        other = backend.db.create_conversation("Other")
+        other_user = backend.db.add_message(other.id, "user", "Elsewhere")
+
+        assert backend.editAndRegenerate(user_id, "   ") is False
+        assert backend.editAndRegenerate(assistant_id, "Nope") is False
+        assert backend.editAndRegenerate(999_999, "Nope") is False
+        assert backend.editAndRegenerate(other_user.id, "Nope") is False
+
+        backend._ready = False
+        assert backend.editAndRegenerate(user_id, "Not ready") is False
+        backend._ready = True
+
+        backend._runtime_ok = False
+        toast_mock = MagicMock()
+        backend.toast.connect(toast_mock)
+        assert backend.editAndRegenerate(user_id, "No runtime") is False
+        toast_mock.assert_called_once()
+        assert "runtime failed" in toast_mock.call_args[0][0]
+
+        msgs = backend.db.messages(conv_id)
+        assert len(msgs) == 2
+        assert msgs[0].content == "Hello"
+
+
 class TestDeleteConversation:
     """Test deleteConversation cleans up database, messages, and attachments."""
 

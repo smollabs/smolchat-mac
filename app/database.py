@@ -264,6 +264,42 @@ class ChatDatabase:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
 
+    def delete_messages_after(self, conversation_id: str, message_id: int) -> list[Message]:
+        """Delete every message after *message_id* in *conversation_id* and return them."""
+        with self._lock, self._conn:
+            anchor = self._conn.execute(
+                "SELECT 1 FROM messages WHERE id = ? AND conversation_id = ?",
+                (message_id, conversation_id),
+            ).fetchone()
+            if anchor is None:
+                return []
+            rows = self._conn.execute(
+                "SELECT * FROM messages WHERE conversation_id = ? AND id > ? ORDER BY id",
+                (conversation_id, message_id),
+            ).fetchall()
+            if not rows:
+                return []
+            self._conn.execute(
+                "DELETE FROM messages WHERE conversation_id = ? AND id > ?",
+                (conversation_id, message_id),
+            )
+            self._conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (time.time(), conversation_id),
+            )
+        return [
+            Message(
+                r["id"],
+                r["conversation_id"],
+                r["role"],
+                r["content"],
+                r["created_at"],
+                r["model_id"],
+                json.loads(r["metadata"] or "{}"),
+            )
+            for r in rows
+        ]
+
     def messages(self, conversation_id: str) -> list[Message]:
         with self._lock:
             rows = self._conn.execute(

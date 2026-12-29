@@ -94,3 +94,46 @@ def test_segment_message_code_and_thinking():
     assert segment_message("```js\nlet x")[-1]["open"] is True
     assert segment_message("<think>still going")[0]["open"] is True
     assert strip_reasoning("<think>a</think>answer") == "answer"
+
+
+def test_update_message_preserves_metadata_when_omitted(db):
+    conv = db.create_conversation("Chat")
+    meta = {"images": ["/tmp/sample.png"], "extra": 1}
+    msg = db.add_message(conv.id, "user", "Original", metadata=meta)
+
+    db.update_message(msg.id, "Edited")
+    updated = db.messages(conv.id)[0]
+    assert updated.content == "Edited"
+    assert updated.metadata == meta
+
+
+def test_delete_messages_after_truncates_and_isolates_conversations(db):
+    conv1 = db.create_conversation("First")
+    u1 = db.add_message(conv1.id, "user", "Q1")
+    a1 = db.add_message(conv1.id, "assistant", "A1")
+    u2 = db.add_message(conv1.id, "user", "Q2")
+    a2 = db.add_message(conv1.id, "assistant", "A2")
+
+    conv2 = db.create_conversation("Second")
+    other_u = db.add_message(conv2.id, "user", "Other Q")
+    other_a = db.add_message(conv2.id, "assistant", "Other A")
+
+    # Wrong conversation or missing ID must be a no-op
+    assert db.delete_messages_after(conv1.id, other_u.id) == []
+    assert db.delete_messages_after(conv1.id, 999_999) == []
+    assert db.count_messages(conv1.id) == 4
+    assert db.count_messages(conv2.id) == 2
+
+    before = db.get_conversation(conv1.id).updated_at
+    time.sleep(0.01)
+    removed = db.delete_messages_after(conv1.id, u1.id)
+    assert [m.id for m in removed] == [a1.id, u2.id, a2.id]
+    assert [m.id for m in db.messages(conv1.id)] == [u1.id]
+    assert db.get_conversation(conv1.id).updated_at > before
+
+    # Other conversation is untouched
+    assert [m.id for m in db.messages(conv2.id)] == [other_u.id, other_a.id]
+
+    # Deleting after the last message is a no-op
+    assert db.delete_messages_after(conv1.id, u1.id) == []
+    assert [m.id for m in db.messages(conv1.id)] == [u1.id]
