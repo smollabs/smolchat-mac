@@ -84,6 +84,13 @@ def test_suggest_title():
     assert suggest_title("   ") == "New chat"
 
 
+def test_suggest_title_multiline():
+    assert suggest_title("First line\nSecond line") == "First line"
+    assert suggest_title("\n\n  First   line\r\nSecond line\nThird") == "First line"
+    assert suggest_title("what is Python? Extra details\nSecond line") == "What is Python?"
+    assert suggest_title("\n   \n") == "New chat"
+
+
 def test_segment_message_code_and_thinking():
     text = "<think>plan it</think>Here:\n```python\ndef f():\n    return 1\n```\nDone."
     segs = segment_message(text)

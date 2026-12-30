@@ -9,6 +9,7 @@ from app.config import (
     ALLOWED_ACCENTS,
     ALLOWED_ROUTING_PREFERENCES,
     ALLOWED_THEMES,
+    AppPaths,
     Settings,
 )
 
@@ -151,3 +152,64 @@ class TestSettingsValidation:
         array_file = tmp_path / "array.json"
         array_file.write_text("[1, 2, 3]", encoding="utf-8")
         assert Settings.load(array_file) == Settings()
+
+    def test_load_ignores_unknown_keys(self, tmp_path: Path):
+        settings_file = tmp_path / "settings.json"
+        raw_data = {
+            "theme": "light",
+            "unknown_key": "ignored",
+            "future_flag": True,
+        }
+        settings_file.write_text(json.dumps(raw_data), encoding="utf-8")
+
+        loaded = Settings.load(settings_file)
+        assert loaded.theme == "light"
+        assert loaded.accent == "violet"
+        assert not hasattr(loaded, "unknown_key")
+        assert not hasattr(loaded, "future_flag")
+
+    def test_save_and_load_round_trip(self, tmp_path: Path):
+        settings_file = tmp_path / "nested" / "settings.json"
+        original = Settings(
+            theme="system",
+            accent="green",
+            routing_preference="quality",
+            default_model_id="smollm2-360m-instruct",
+            temperature=0.3,
+            max_tokens=2048,
+            context_length=8192,
+            system_prompt="Be concise.",
+            use_gpu=False,
+            enable_thinking=True,
+        )
+
+        original.save(settings_file)
+        assert settings_file.is_file()
+        assert not settings_file.with_suffix(".tmp").exists()
+
+        reloaded = Settings.load(settings_file)
+        assert reloaded == original
+
+
+class TestAppPaths:
+    """Test AppPaths.default() resolution with SMOLCHAT_HOME."""
+
+    def test_default_honours_smolchat_home(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        home_dir = tmp_path / "custom-home"
+        monkeypatch.setenv("SMOLCHAT_HOME", str(home_dir))
+
+        paths = AppPaths.default()
+        assert paths.data == home_dir / "data"
+        assert paths.cache == home_dir / "cache"
+        assert paths.logs == home_dir / "logs"
+
+    def test_default_without_smolchat_home_uses_library(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.delenv("SMOLCHAT_HOME", raising=False)
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        paths = AppPaths.default()
+        assert paths.data == tmp_path / "Library" / "Application Support" / "SmolWorks" / "SmolChat"
+        assert paths.cache == tmp_path / "Library" / "Caches" / "SmolWorks" / "SmolChat"
+        assert paths.logs == tmp_path / "Library" / "Logs" / "SmolWorks" / "SmolChat"

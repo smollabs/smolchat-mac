@@ -311,10 +311,11 @@ def suggest_title(first_message: str, limit: int = 48) -> str:
     Small models are unreliable at summarising into titles, so SmolChat uses a
     deterministic heuristic: first sentence/line, trimmed on a word boundary.
     """
-    text = " ".join(first_message.strip().split())
-    if not text:
+    lines = [line.strip() for line in first_message.splitlines() if line.strip()]
+    if not lines:
         return "New chat"
-    for sep in ("\n", ". ", "? ", "! "):
+    text = " ".join(lines[0].split())
+    for sep in (". ", "? ", "! "):
         idx = text.find(sep)
         if 0 < idx < limit:
             text = text[: idx + (1 if sep.strip() in "?!" else 0)]
